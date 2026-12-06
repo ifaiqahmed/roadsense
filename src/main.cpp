@@ -147,6 +147,7 @@ void gpsTask(void *) {
 // ---------- Task 4: WiFi + MQTT ----------
 void netTask(void *) {
   WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(false);                  // let WiFiMulti choose the network
   wifiMulti.addAP(WIFI_SSID, WIFI_PASS);         // home WiFi
   wifiMulti.addAP(HOTSPOT_SSID, HOTSPOT_PASS);   // phone hotspot (for rides)
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
@@ -161,8 +162,12 @@ void netTask(void *) {
     // connect to whichever known network is available
     if (WiFi.status() != WL_CONNECTED && millis() - lastWifiTry > 5000) {
       lastWifiTry = millis();
-      if (wifiMulti.run(3000) == WL_CONNECTED)
+      Serial.println("[net] WiFi not connected, scanning...");
+      WiFi.disconnect();
+      if (wifiMulti.run(8000) == WL_CONNECTED)
         Serial.printf("[net] WiFi connected: %s\n", WiFi.SSID().c_str());
+      else
+        Serial.println("[net] no known WiFi found");
     }
 
     if (WiFi.status() == WL_CONNECTED && !mqtt.connected() && millis() - lastTry > 3000) {
