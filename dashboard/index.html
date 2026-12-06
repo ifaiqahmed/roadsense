@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RoadSense – Live Pothole Map</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<style>
+  :root {
+    --bg: #0f1419; --panel: #171d24; --line: #26303a; --text: #e6edf3; --muted: #8b98a5;
+    --high: #ef4444; --med: #f59e0b; --low: #eab308; --ok: #22c55e;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--text);
+         height: 100vh; display: grid; grid-template-rows: auto 1fr; }
+  header { display: flex; align-items: center; gap: 16px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 18px; font-weight: 650; }
+  header h1 span { color: var(--muted); font-weight: 400; }
+  .pill { margin-left: auto; font-size: 13px; padding: 5px 12px; border-radius: 99px; background: var(--panel);
+          border: 1px solid var(--line); display: flex; align-items: center; gap: 8px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  main { display: grid; grid-template-columns: 1fr 340px; min-height: 0; }
+  #map { height: 100%; }
+  aside { border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
+  section { padding: 16px; border-bottom: 1px solid var(--line); }
+  h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin-bottom: 10px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .stat { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; }
+  .stat b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; }
+  .stat small { color: var(--muted); font-size: 12px; }
+  .counts { display: flex; gap: 8px; }
+  .counts .stat { flex: 1; text-align: center; }
+  .high { color: var(--high); } .med { color: var(--med); } .low { color: var(--low); }
+  label { font-size: 13px; color: var(--muted); display: flex; gap: 8px; align-items: center; margin-top: 10px; cursor: pointer; }
+  button { margin-top: 10px; background: var(--panel); color: var(--text); border: 1px solid var(--line);
+           border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer; }
+  button:hover { border-color: var(--muted); }
+  #events { flex: 1; overflow-y: auto; padding: 8px 16px 16px; }
+  .ev { display: grid; grid-template-columns: auto 1fr auto; gap: 10px; align-items: center; padding: 9px 0;
+        border-bottom: 1px solid var(--line); font-size: 13px; cursor: pointer; }
+  .badge { font-size: 11px; font-weight: 700; padding: 3px 7px; border-radius: 4px; color: #111; }
+  .badge.HIGH { background: var(--high); } .badge.MEDIUM { background: var(--med); } .badge.LOW { background: var(--low); }
+  .ev .where { color: var(--muted); font-size: 12px; }
+  .ev time { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .empty { color: var(--muted); font-size: 13px; padding: 12px 0; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; grid-template-rows: 55vh auto; } aside { border-left: 0; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>RoadSense <span>· live pothole map</span></h1>
+  <div class="pill"><span class="dot" id="brokerDot"></span><span id="brokerText">Connecting to broker…</span></div>
+</header>
+
+<main>
+  <div id="map"></div>
+  <aside>
+    <section>
+      <h2>Device</h2>
+      <div class="grid">
+        <div class="stat"><small>Status</small><b id="devState">–</b></div>
+        <div class="stat"><small>Uptime</small><b id="devUp">–</b></div>
+        <div class="stat"><small>GPS</small><b id="devGps">–</b></div>
+        <div class="stat"><small>WiFi</small><b id="devRssi">–</b></div>
+      </div>
+    </section>
+
+    <section>
+      <h2>Events this session</h2>
+      <div class="counts">
+        <div class="stat"><small>High</small><b class="high" id="cHigh">0</b></div>
+        <div class="stat"><small>Medium</small><b class="med" id="cMed">0</b></div>
+        <div class="stat"><small>Low</small><b class="low" id="cLow">0</b></div>
+      </div>
+      <label><input type="checkbox" id="bench" checked> Desk test: show no-GPS events near map centre</label>
+      <button id="clear">Clear map</button>
+    </section>
+
+    <h2 style="padding:16px 16px 0">Latest events</h2>
+    <div id="events"><div class="empty">Waiting for events… tap the device.</div></div>
+  </aside>
+</main>
+
+<script>
+  // ---------- Config ----------
+  const BROKER = 'wss://broker.hivemq.com:8884/mqtt';
+  const TOPIC_EVENT = 'faiq/roadsense/event';
+  const TOPIC_STATUS = 'faiq/roadsense/status';
+  const HOME = [53.0793, 8.8017];          // Bremen
+  const COLORS = { HIGH: '#ef4444', MEDIUM: '#f59e0b', LOW: '#eab308' };
+
+  // ---------- Map ----------
+  const map = L.map('map').setView(HOME, 14);
+  // Esri dark grey basemap (no API key needed) + street labels on top
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}', {
+    attribution: 'Tiles &copy; Esri', maxZoom: 16
+  }).addTo(map);
+  L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Reference/MapServer/tile/{z}/{y}/{x}', {
+    maxZoom: 16
+  }).addTo(map);
+  const layer = L.layerGroup().addTo(map);
+
+  // ---------- State ----------
+  const counts = { HIGH: 0, MEDIUM: 0, LOW: 0 };
+  let lastStatusAt = 0;
+  const $ = id => document.getElementById(id);
+
+  function addEvent(e) {
+    const sev = e.sev in COLORS ? e.sev : 'LOW';
+    counts[sev]++;
+    $('cHigh').textContent = counts.HIGH;
+    $('cMed').textContent = counts.MEDIUM;
+    $('cLow').textContent = counts.LOW;
+
+    // where to draw it
+    let pos = null, label;
+    if (e.fix) {
+      pos = [e.lat, e.lng];
+      label = `${e.lat.toFixed(5)}, ${e.lng.toFixed(5)} · ${e.spd} km/h`;
+    } else if ($('bench').checked) {
+      const c = map.getCenter();
+      pos = [c.lat + (Math.random() - .5) * .006, c.lng + (Math.random() - .5) * .01];
+      label = 'no GPS fix (placed near centre)';
+    } else {
+      label = 'no GPS fix';
+    }
+
+    let marker = null;
+    if (pos) {
+      marker = L.circleMarker(pos, {
+        radius: 6 + Math.min(e.peak, 4) * 3, color: COLORS[sev], fillColor: COLORS[sev],
+        fillOpacity: e.fix ? .75 : .35, weight: 2, dashArray: e.fix ? null : '3 3'
+      }).addTo(layer).bindPopup(`<b>${sev}</b> · peak ${e.peak} g<br>${label}<br>${new Date().toLocaleTimeString()}`);
+      if (e.fix) map.panTo(pos);
+    }
+
+    // list item
+    const list = $('events');
+    if (list.querySelector('.empty')) list.innerHTML = '';
+    const row = document.createElement('div');
+    row.className = 'ev';
+    row.innerHTML = `<span class="badge ${sev}">${sev}</span>
+      <div>${e.peak} g<div class="where">${label}</div></div>
+      <time>${new Date().toLocaleTimeString()}</time>`;
+    if (marker) row.onclick = () => { map.setView(marker.getLatLng(), 16); marker.openPopup(); };
+    list.prepend(row);
+  }
+
+  function showStatus(s) {
+    lastStatusAt = Date.now();
+    const m = Math.floor(s.up_s / 60), sec = s.up_s % 60;
+    $('devUp').textContent = `${m}m ${sec}s`;
+    $('devGps').textContent = s.fix ? `Fix · ${s.sats} sats` : `No fix · ${s.sats}`;
+    $('devRssi').textContent = s.rssi ? `${s.rssi} dBm` : '–';
+    tickOnline();
+  }
+
+  function tickOnline() {
+    const online = Date.now() - lastStatusAt < 12000;
+    $('devState').textContent = lastStatusAt ? (online ? 'Online' : 'Offline') : '–';
+    $('devState').style.color = online ? 'var(--ok)' : 'var(--muted)';
+  }
+  setInterval(tickOnline, 2000);
+
+  $('clear').onclick = () => {
+    layer.clearLayers();
+    counts.HIGH = counts.MEDIUM = counts.LOW = 0;
+    ['cHigh', 'cMed', 'cLow'].forEach(id => $(id).textContent = 0);
+    $('events').innerHTML = '<div class="empty">Waiting for events… tap the device.</div>';
+  };
+
+  // ---------- MQTT ----------
+  const client = mqtt.connect(BROKER, {
+    clientId: 'roadsense-dash-' + Math.random().toString(16).slice(2, 8),
+    reconnectPeriod: 3000
+  });
+
+  function setBroker(on, text) {
+    $('brokerDot').classList.toggle('on', on);
+    $('brokerText').textContent = text;
+  }
+
+  client.on('connect', () => {
+    setBroker(true, 'Connected to broker');
+    client.subscribe('faiq/roadsense/#');
+  });
+  client.on('reconnect', () => setBroker(false, 'Reconnecting…'));
+  client.on('close', () => setBroker(false, 'Disconnected'));
+  client.on('error', err => setBroker(false, 'Error: ' + err.message));
+
+  client.on('message', (topic, payload) => {
+    let data;
+    try { data = JSON.parse(payload.toString()); } catch { return; }
+    if (topic === TOPIC_EVENT) addEvent(data);
+    else if (topic === TOPIC_STATUS) showStatus(data);
+  });
+</script>
+</body>
+</html>
